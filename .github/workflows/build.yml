@@ -1,0 +1,82 @@
+name: Build LeviImmersion (ARMv7)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-armv7:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unpack LeviImmersion source
+        run: |
+          set -euo pipefail
+          unzip -q -o LeviImmersion-v1.0-armeabi-v7a-src.zip
+          ls -la LeviImmersion/mod/src
+
+      - name: Set up JDK 17 (for SitOverlayHelper DEX)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Compile SitOverlayHelper.java into embedded DEX header
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          BUILD_TOOLS="$(ls -d "${SDK_ROOT}/build-tools/"* | sort -V | tail -n 1)"
+          ANDROID_JAR="$(ls -d "${SDK_ROOT}/platforms/android-"*/android.jar | sort -V | tail -n 1)"
+          mkdir -p build_dex/classes build_armv7
+          javac --release 8 -cp "$ANDROID_JAR" -d build_dex/classes LeviImmersion/mod/java/com/leviimmersion/SitOverlayHelper.java
+          "$BUILD_TOOLS/d8" --min-api 21 --output build_dex build_dex/classes/com/leviimmersion/*.class
+          python3 - << 'PY'
+          data = open("build_dex/classes.dex", "rb").read()
+          with open("build_armv7/sit_overlay_dex.h", "w") as f:
+              f.write("#pragma once\n#include <cstdint>\n")
+              f.write(f"static const unsigned int sit_overlay_dex_len = {len(data)};\n")
+              f.write("static const uint8_t sit_overlay_dex[] = {\n")
+              for i in range(0, len(data), 16):
+                  f.write("  " + ", ".join(f"0x{b:02x}" for b in data[i:i+16]) + ",\n")
+              f.write("};\n")
+          print(f"Generated sit_overlay_dex.h ({len(data)} bytes)")
+          PY
+
+      - name: Configure & Build libLeviImmersion.so (armeabi-v7a, API 21, c++_shared)
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:?ANDROID_NDK_LATEST_HOME not set}"
+          cmake -S LeviImmersion/mod -B build_armv7 \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-21 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_armv7 -j$(nproc)
+          STRIP="$(find "$NDK_DIR" -name llvm-strip | head -n 1)"
+          "$STRIP" --strip-unneeded build_armv7/libLeviImmersion.so
+          echo "=== Verify emutls_count == 0 ==="
+          EMUTLS_COUNT="$(nm -D build_armv7/libLeviImmersion.so | grep -c emutls || true)"
+          echo "emutls_count=$EMUTLS_COUNT"
+          test "$EMUTLS_COUNT" -eq 0
+          echo "=== Exported symbols ==="
+          nm -D --defined-only build_armv7/libLeviImmersion.so | grep -E "mod_init|PLMod_Load|LeviMod_Load|JNI_OnLoad"
+
+      - name: Package LeviImmersion-v1.0-armeabi-v7a.zip
+        run: |
+          set -euo pipefail
+          mkdir -p pkg/LeviImmersion
+          cp build_armv7/libLeviImmersion.so pkg/LeviImmersion/libLeviImmersion.so
+          cp LeviImmersion/mod/manifest.json pkg/LeviImmersion/manifest.json
+          (cd pkg && zip -r ../LeviImmersion-v1.0-armeabi-v7a.zip LeviImmersion)
+          ls -lh LeviImmersion-v1.0-armeabi-v7a.zip
+          sha256sum LeviImmersion-v1.0-armeabi-v7a.zip
+
+      - name: Upload LeviImmersion artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeviImmersion-v1.0-armeabi-v7a
+          path: LeviImmersion-v1.0-armeabi-v7a.zipname: Build LeviImmersion (ARMv7)
